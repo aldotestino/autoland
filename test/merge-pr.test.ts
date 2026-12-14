@@ -10,9 +10,11 @@ import {
   type RepoApi,
   type Review,
   type ReviewStatus,
+  type StackLayer,
 } from "../src/github";
 import { processPr } from "../src/merge-pr";
 import { Repair, RepairFailed } from "../src/repair";
+import { StackRebase, type StackRebaseFailed, type StackRebaseResult } from "../src/stack";
 import { Tty } from "../src/tty";
 import { Ui } from "../src/ui";
 
@@ -49,7 +51,12 @@ interface Script {
   readonly reviews?: ReadonlyArray<Review>;
   readonly status?: Partial<ReviewStatus>;
   readonly approve?: Effect.Effect<void, GitHubError>;
-  readonly merge?: Effect.Effect<void, GitHubError>;
+  /** One per merge attempt; the last repeats. */
+  readonly merge?:
+    | Effect.Effect<void, GitHubError>
+    | ReadonlyArray<Effect.Effect<void, GitHubError>>;
+  readonly stack?: ReadonlyArray<StackLayer>;
+  readonly rebase?: Effect.Effect<StackRebaseResult, StackRebaseFailed>;
   readonly tip?: ReadonlyArray<string>;
   /** Answers to prompts, in order. Undefined means no terminal is available. */
   readonly answers?: ReadonlyArray<unknown>;
@@ -68,6 +75,7 @@ const run = (script: Script, options: Partial<Parameters<typeof processPr>[2]> =
     let checks = 0;
     let tips = 0;
     let answers = 0;
+    let merges = 0;
 
     const api: RepoApi = {
       openPrsWithLabels: () => Effect.die("unused"),
@@ -83,6 +91,12 @@ const run = (script: Script, options: Partial<Parameters<typeof processPr>[2]> =
         Effect.sync(() => {
           calls.push(`update:${head}`);
         }),
+      stack: () =>
+        Effect.succeed(
+          script.stack ?? [
+            { number: 1, ref: "feature", head: HEAD, open: true, merged: false, repoId: 1 },
+          ],
+        ),
       requiredChecks: () => Effect.sync(() => next(script.checks ?? [[]], checks++)),
       reviews: () => Effect.succeed(script.reviews ?? []),
       reviewStatus: () =>
@@ -101,7 +115,10 @@ const run = (script: Script, options: Partial<Parameters<typeof processPr>[2]> =
       merge: (_, method, head) =>
         Effect.suspend(() => {
           calls.push(`merge:${method}:${head}`);
-          return script.merge ?? Effect.void;
+          const merge = script.merge ?? Effect.void;
+          return Array.isArray(merge)
+            ? next(merge, merges++)
+            : (merge as Effect.Effect<void, GitHubError>);
         }),
     };
 
@@ -138,6 +155,20 @@ const run = (script: Script, options: Partial<Parameters<typeof processPr>[2]> =
                 return script.answers === undefined
                   ? Option.none<A>()
                   : Option.some(next(script.answers, answers++) as A);
+              }),
+          }),
+        ),
+      ),
+      Layer.merge(
+        Layer.succeed(
+          StackRebase,
+          StackRebase.of({
+            run: ({ baseTip, below, layers }) =>
+              Effect.suspend(() => {
+                calls.push(
+                  `rebase:${baseTip}:${layers.map((layer) => layer.number).join(",")}:${below ?? "-"}`,
+                );
+                return script.rebase ?? Effect.succeed({ _tag: "Pushed", head: HEAD_2 } as const);
               }),
           }),
         ),
@@ -403,6 +434,116 @@ describe("processPr", () => {
       assert.include(output, "✓ PR #1: branch updated.");
     }),
   );
+
+  describe("in a stack", () => {
+    const stacked = pull({ mergeable_state: "behind", stack: { number: 7 } });
+    const outOfDate = fail("Head branch is out of date");
+    const REBASE = `rebase:${BASE}:1:-`;
+
+    it.effect("merges a branch that is behind as it is when GitHub allows it", () =>
+      Effect.gen(function* () {
+        const { calls, outcome, output } = yield* run({ pulls: [stacked, merged], behind: [3] });
+        assert.strictEqual(outcome, "done");
+        assert.deepStrictEqual(calls, [APPROVE, MERGE]);
+        assert.include(output, "3 commits behind. GitHub does not update a stacked PR's branch");
+      }),
+    );
+
+    it.effect("rebases the stack when the merge needs an up-to-date branch, then merges", () =>
+      Effect.gen(function* () {
+        const { calls, outcome, output } = yield* run({
+          pulls: [stacked, stacked, pull({ sha: HEAD_2, stack: { number: 7 } }), merged],
+          behind: [3, 0],
+          merge: [outOfDate, Effect.void],
+        });
+        assert.strictEqual(outcome, "done");
+        assert.deepStrictEqual(calls, [
+          APPROVE,
+          MERGE,
+          REBASE,
+          `approve:${HEAD_2}`,
+          `merge:squash:${HEAD_2}`,
+        ]);
+        assert.include(output, "✓ PR #1: rebased and pushed.");
+        assert.include(output, "✓ PR #1: branch updated.");
+      }),
+    );
+
+    it.effect("moves the open PRs above it, and leaves out the merged PR below", () =>
+      Effect.gen(function* () {
+        const below = "d".repeat(40);
+        const { calls, output } = yield* run({
+          pulls: [stacked, stacked, pull({ sha: HEAD_2, stack: { number: 7 } }), merged],
+          behind: [3, 0],
+          merge: [outOfDate, Effect.void],
+          stack: [
+            { number: 0, ref: "lower", head: below, open: false, merged: true, repoId: 1 },
+            { number: 1, ref: "feature", head: HEAD, open: true, merged: false, repoId: 1 },
+            { number: 2, ref: "upper", head: HEAD_2, open: true, merged: false, repoId: 1 },
+          ],
+        });
+        assert.include(calls, `rebase:${BASE}:1,2:${below}`);
+        assert.include(output, "rebased and pushed, with the 1 open PR above it.");
+      }),
+    );
+
+    it.effect("does not rebase onto the base while a PR below it is open", () =>
+      Effect.gen(function* () {
+        const { calls, outcome, output } = yield* run({
+          pulls: [stacked],
+          behind: [3],
+          merge: outOfDate,
+          stack: [
+            { number: 0, ref: "lower", head: HEAD_2, open: true, merged: false, repoId: 1 },
+            { number: 1, ref: "feature", head: HEAD, open: true, merged: false, repoId: 1 },
+          ],
+        });
+        assert.strictEqual(outcome, "unmerged");
+        assert.deepStrictEqual(calls, [APPROVE, MERGE]);
+        assert.include(output, "PR #0, below it in the stack, is still open");
+      }),
+    );
+
+    it.effect("skips on a rebase conflict, pointing to gh stack", () =>
+      Effect.gen(function* () {
+        const { calls, outcome, output } = yield* run({
+          pulls: [stacked],
+          behind: [3],
+          merge: outOfDate,
+          rebase: Effect.succeed({
+            _tag: "Conflict",
+            ref: "feature",
+            detail: "CONFLICT (content)",
+          }),
+        });
+        assert.strictEqual(outcome, "unmerged");
+        assert.deepStrictEqual(calls, [APPROVE, MERGE, REBASE]);
+        assert.include(output, "rebasing feature hit conflicts; skipped.");
+        assert.include(output, "resolve them with `gh stack rebase`");
+      }),
+    );
+
+    it.effect("skips when a rebase changes nothing but the merge stays blocked", () =>
+      Effect.gen(function* () {
+        const { outcome, output } = yield* run({
+          pulls: [stacked],
+          behind: [3],
+          merge: outOfDate,
+          rebase: Effect.succeed({ _tag: "Pushed", head: HEAD }),
+        });
+        assert.strictEqual(outcome, "unmerged");
+        assert.include(output, "stack already on the base branch, but the merge is blocked");
+      }),
+    );
+
+    it.effect("says on a dry run that it rebases only if needed", () =>
+      Effect.gen(function* () {
+        const { calls, output } = yield* run({ pulls: [stacked] }, { dryRun: true });
+        assert.deepStrictEqual(calls, []);
+        assert.include(output, "PR #1: behind; would rebase its stack only if the merge needs it");
+      }),
+    );
+  });
 
   it.effect("waits for pending checks and skips failed ones", () =>
     Effect.gen(function* () {

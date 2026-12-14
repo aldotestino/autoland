@@ -44,7 +44,7 @@ PRs are deduplicated and processed in ascending numeric order. The tool updates 
 
 Before merging, it checks each reviewer's current vote and GitHub's review decision. If GitHub still requires a review and you have not approved, it submits an approval as your authenticated `gh` account, pinned to the checked commit, even when someone else has approved, because their approval may not satisfy a code-owner rule. It does not vote when someone has approved, GitHub still requires a review, and every code owner it is waiting on is another person, because that points to a code-owner rule your approval could not satisfy; the PR is left unmerged. If the branch requires no review, an existing approval from anyone is enough. Approvals are not duplicated. Outstanding change requests or approval failures leave the PR unmerged. When a review is what blocks the PR, the output names the reviewers GitHub is waiting on. GitHub does not allow you to approve your own PR. Dry runs do not approve.
 
-The order is **update or repair → wait for required checks → approve if needed → merge**. There is no approval check before an update or conflict repair. Branches are compared against the live base branch tip, not the base SHA stored in the PR response. Approval is checked only for the merge-ready commit. If the base moves during a merge attempt, the tool retries the update instead of skipping the PR.
+The order is **update or repair → wait for required checks → approve if needed → merge**. There is no approval check before an update or conflict repair. Branches are compared against the live base branch tip, not the base SHA stored in the PR response. GitHub does not update the branch of a PR that is part of a [stack](https://gh.io/stacks), so a stacked PR that is behind is merged as it is when GitHub's rules allow it. If the merge is blocked because the branch is behind, the tool rebases the stack itself, as `gh stack rebase` does: in a temporary worktree, it moves the PR and every open PR above it onto the base, leaving out the commits of a squash-merged PR below, and pushes all of them in one atomic push. Each branch is leased to the commit that was checked, so a push made in the meantime is never overwritten. This rewrites the branches' history, so anyone with them checked out will need to reset. It only rebases the lowest open PR of a stack; a rebase conflict leaves the PR unmerged, with a hint to run `gh stack rebase`. Approval is checked only for the merge-ready commit. If the base moves during a merge attempt, the tool retries the update instead of skipping the PR.
 
 In a terminal, each action uses a single-line spinner that becomes a green checkmark or red X when it finishes. Redirected output and dumb terminals use plain text; `NO_COLOR` disables color without disabling animation.
 
@@ -90,20 +90,21 @@ bun run fmt
 
 `effect`, `@effect/*`, and `@effect/platform-node-shared` are pinned to the exact version that `@opencode/client` requires as a peer. Upgrade them together.
 
-| File                      | Responsibility                              |
-| ------------------------- | ------------------------------------------- |
-| `src/cli.ts`              | Command definition, layers, exit status     |
-| `src/batch.ts`            | Input resolution and the batch loop         |
-| `src/merge-pr.ts`         | The state machine for one PR                |
-| `src/github.ts`           | `gh` calls and response schemas             |
-| `src/repair.ts`           | Worktree setup for a conflict repair        |
-| `src/opencode.ts`         | OpenCode sessions through the Effect client |
-| `src/picker.ts`           | The PR checkbox list                        |
-| `src/tty.ts`              | Prompts on the controlling terminal         |
-| `src/ui.ts`               | Output and the status line                  |
-| `scripts/npm-packages.ts` | The manifests of what gets published        |
-| `scripts/build-npm.ts`    | Compiles every platform into `dist/npm`     |
-| `scripts/launcher.cjs`    | The published `autoland` command            |
+| File                      | Responsibility                               |
+| ------------------------- | -------------------------------------------- |
+| `src/cli.ts`              | Command definition, layers, exit status      |
+| `src/batch.ts`            | Input resolution and the batch loop          |
+| `src/merge-pr.ts`         | The state machine for one PR                 |
+| `src/github.ts`           | `gh` calls and response schemas              |
+| `src/repair.ts`           | Worktree setup for a conflict repair         |
+| `src/stack.ts`            | Rebasing a stack that GitHub will not update |
+| `src/opencode.ts`         | OpenCode sessions through the Effect client  |
+| `src/picker.ts`           | The PR checkbox list                         |
+| `src/tty.ts`              | Prompts on the controlling terminal          |
+| `src/ui.ts`               | Output and the status line                   |
+| `scripts/npm-packages.ts` | The manifests of what gets published         |
+| `scripts/build-npm.ts`    | Compiles every platform into `dist/npm`      |
+| `scripts/launcher.cjs`    | The published `autoland` command             |
 
 ## Releasing
 

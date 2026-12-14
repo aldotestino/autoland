@@ -3,6 +3,7 @@ import { Prompt } from "effect/cli";
 import type { BatchOptions } from "./domain";
 import { GitHub, type PullRequest, type Review, type ReviewStatus } from "./github";
 import { Repair } from "./repair";
+import { planStackRebase, StackRebase } from "./stack";
 import { Tty } from "./tty";
 import { Ui } from "./ui";
 
@@ -93,6 +94,7 @@ export const processPr = Effect.fn("processPr")(function* (
   const ui = yield* Ui;
   const tty = yield* Tty;
   const repair = yield* Repair;
+  const stackRebase = yield* StackRebase;
   const api = (yield* GitHub).forRepo(repo);
 
   const title = (text: string) => `PR #${number}: ${text}`;
@@ -152,6 +154,61 @@ export const processPr = Effect.fn("processPr")(function* (
     return true;
   });
 
+  /**
+   * Whether the stack was rebased onto `baseTip` and pushed. GitHub does not update a
+   * stacked PR's branch, so this is the only way to bring one up to date.
+   */
+  const rebaseStack = Effect.fn("rebaseStack")(function* (
+    pr: PullRequest,
+    stackNumber: number,
+    baseTip: string,
+  ) {
+    yield* ui.start(title("rebasing its stack onto the base branch"));
+    const plan = planStackRebase(yield* api.stack(stackNumber), number);
+    const url = pr.head.repo?.ssh_url;
+    if (plan._tag === "Blocked" || url === undefined) {
+      yield* ui.finish(false, title("cannot rebase its stack; skipped."));
+      yield* ui.log(
+        `PR #${number}: ${plan._tag === "Blocked" ? plan.reason : "Its repository is unavailable, so it cannot be pushed."}`,
+      );
+      return false;
+    }
+    const result = yield* Effect.result(
+      stackRebase.run({ url, baseTip, below: plan.below, layers: plan.layers }),
+    );
+    if (Result.isFailure(result)) {
+      yield* ui.finish(false, title("stack rebase failed; skipped."));
+      yield* ui.error(result.failure.message);
+      return false;
+    }
+    const rebased = result.success;
+    if (rebased._tag === "Conflict") {
+      yield* ui.finish(false, title(`rebasing ${rebased.ref} hit conflicts; skipped.`));
+      if (rebased.detail !== "") yield* ui.log(rebased.detail);
+      yield* ui.log(
+        `PR #${number}: resolve them with \`gh stack rebase\`, push with \`gh stack push\`, then rerun.`,
+      );
+      return false;
+    }
+    if (rebased.head === pr.head.sha) {
+      yield* ui.finish(
+        false,
+        title("stack already on the base branch, but the merge is blocked; skipped."),
+      );
+      return false;
+    }
+    const others = plan.layers.length - 1;
+    yield* ui.finish(
+      true,
+      title(
+        others === 0
+          ? "rebased and pushed."
+          : `rebased and pushed, with the ${others} open PR${others === 1 ? "" : "s"} above it.`,
+      ),
+    );
+    return true;
+  });
+
   const handleConflict = Effect.fn("handleConflict")(function* (pr: PullRequest) {
     yield* ui.finish(
       false,
@@ -193,6 +250,7 @@ export const processPr = Effect.fn("processPr")(function* (
     let deadline = (yield* Clock.currentTimeMillis) + timeoutMillis;
     let updatingSha: string | undefined;
     let approvalCheckedHead: string | undefined;
+    let stackedBehindLogged = false;
 
     yield* ui.start(readingStatus);
     while ((yield* Clock.currentTimeMillis) < deadline) {
@@ -218,8 +276,10 @@ export const processPr = Effect.fn("processPr")(function* (
       }
 
       if (options.dryRun) {
+        const update =
+          pr.stack == null ? "update if behind" : "rebase its stack only if the merge needs it";
         yield* ui.log(
-          `PR #${number}: ${pr.mergeable_state}; would update if behind, wait for required checks, approve if needed, then ${options.method}-merge.`,
+          `PR #${number}: ${pr.mergeable_state}; would ${update}, wait for required checks, approve if needed, then ${options.method}-merge.`,
         );
         return "done" as const;
       }
@@ -262,7 +322,15 @@ export const processPr = Effect.fn("processPr")(function* (
       const status = yield* ui.current;
       if (status === checkingBase) yield* ui.finish(true, title("base branch checked."));
 
-      if (behind > 0) {
+      // GitHub refuses to update a stacked PR's branch, so its own rules decide whether
+      // a branch that is behind may merge.
+      if (behind > 0 && pr.stack != null && !stackedBehindLogged) {
+        yield* ui.log(
+          `PR #${number}: ${behind} commits behind. GitHub does not update a stacked PR's branch, so its stack is rebased only if the merge needs it.`,
+        );
+        stackedBehindLogged = true;
+      }
+      if (behind > 0 && pr.stack == null) {
         const running = yield* ui.current;
         if (running !== "") yield* ui.finish(false, `${running} (base changed).`);
         yield* ui.start(title(`updating branch (${behind} commits behind)`));
@@ -312,7 +380,18 @@ export const processPr = Effect.fn("processPr")(function* (
       const fresh = yield* api.pull(number);
       if (fresh.merged || fresh.mergeable === false || fresh.head.sha !== head) continue;
       const freshTip = yield* api.branchTip(fresh.base.ref);
-      if (freshTip !== baseTip || fresh.mergeable_state === "behind") {
+      if (freshTip !== baseTip) {
+        yield* poll;
+        continue;
+      }
+      if (fresh.mergeable_state === "behind") {
+        if (fresh.stack == null) {
+          yield* poll;
+          continue;
+        }
+        if (!(yield* rebaseStack(fresh, fresh.stack.number, freshTip))) return "unmerged" as const;
+        updatingSha = head;
+        yield* ui.start(title("waiting for GitHub to see the rebased branch"));
         yield* poll;
         continue;
       }

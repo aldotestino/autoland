@@ -25,8 +25,36 @@ export const PullRequest = Schema.Struct({
   base: Schema.Struct({ ref: NonEmpty, sha: Sha, repo: RepoRef }),
   // `repo` is null when the fork a PR came from has been deleted.
   head: Schema.Struct({ ref: Schema.String, sha: Sha, repo: RepoRef }),
+  // Set while the PR belongs to a stack; absent where GitHub has no stacked PRs.
+  stack: Schema.optional(Schema.NullOr(Schema.Struct({ number: PrNumber }))),
 });
 export type PullRequest = typeof PullRequest.Type;
+
+const StackResponse = Schema.Struct({
+  // Bottom up.
+  pull_requests: Schema.Array(
+    Schema.Struct({
+      number: PrNumber,
+      state: Schema.Literals(["open", "closed"]),
+      merged_at: Schema.NullOr(Schema.String),
+      head: Schema.Struct({
+        ref: NonEmpty,
+        sha: Sha,
+        repo: Schema.NullOr(Schema.Struct({ id: Schema.Number })),
+      }),
+    }),
+  ),
+});
+
+/** One PR of a stack. */
+export interface StackLayer {
+  readonly number: number;
+  readonly ref: string;
+  readonly head: string;
+  readonly open: boolean;
+  readonly merged: boolean;
+  readonly repoId: number | null;
+}
 
 const Pages = <S extends Schema.Top>(item: S) => Schema.Array(Schema.Array(item));
 
@@ -136,7 +164,10 @@ export interface RepoApi {
   /** The live branch tip. A PR's own `base.sha` can lag behind it. */
   readonly branchTip: (ref: string) => Effect.Effect<string, GitHubError>;
   readonly behindBy: (base: string, head: string) => Effect.Effect<number, GitHubError>;
+  /** GitHub refuses this for a PR in a stack. */
   readonly updateBranch: (number: number, head: string) => Effect.Effect<void, GitHubError>;
+  /** The PRs of a stack, bottom up. */
+  readonly stack: (stackNumber: number) => Effect.Effect<ReadonlyArray<StackLayer>, GitHubError>;
   readonly requiredChecks: (number: number) => Effect.Effect<ReadonlyArray<Check>, GitHubError>;
   readonly reviews: (number: number) => Effect.Effect<ReadonlyArray<Review>, GitHubError>;
   readonly reviewStatus: (number: number) => Effect.Effect<ReviewStatus, GitHubError>;
@@ -272,6 +303,21 @@ export class GitHub extends Context.Service<
             "-f",
             `expected_head_sha=${head}`,
           ]).pipe(Effect.asVoid),
+
+        stack: (stackNumber) =>
+          stdout(["api", `repos/${repo}/stacks/${stackNumber}`]).pipe(
+            Effect.flatMap(decode(StackResponse, "Invalid stack response.")),
+            Effect.map(({ pull_requests }) =>
+              pull_requests.map((pull) => ({
+                number: pull.number,
+                ref: pull.head.ref,
+                head: pull.head.sha,
+                open: pull.state === "open",
+                merged: pull.merged_at !== null,
+                repoId: pull.head.repo?.id ?? null,
+              })),
+            ),
+          ),
 
         requiredChecks: (number) =>
           raw([
