@@ -10,6 +10,7 @@ import { GitHub } from "./github";
 import { Agent } from "./opencode";
 import { params } from "./params";
 import { Repair } from "./repair";
+import { StackRebase } from "./stack";
 import { Tty } from "./tty";
 import { Ui } from "./ui";
 
@@ -32,6 +33,7 @@ const mergePrs = Command.make(
           Layer.provideMerge(Tty.layer({ interactive: !nonInteractive })),
           Layer.provideMerge(Ui.layer),
           Layer.merge(GitHub.layer),
+          Layer.merge(StackRebase.layer),
           Layer.provide(BunHttpClient.layer),
         ),
       ),

@@ -3,6 +3,7 @@ import { Prompt } from "effect/cli";
 import type { BatchOptions } from "./domain";
 import { GitHub, type PullRequest, type Review, type ReviewStatus } from "./github";
 import { Repair } from "./repair";
+import { planStackRebase, StackRebase } from "./stack";
 import { Tty } from "./tty";
 import { Ui } from "./ui";
 
@@ -93,6 +94,7 @@ export const processPr = Effect.fn("processPr")(function* (
   const ui = yield* Ui;
   const tty = yield* Tty;
   const repair = yield* Repair;
+  const stackRebase = yield* StackRebase;
   const api = (yield* GitHub).forRepo(repo);
 
   const title = (text: string) => `PR #${number}: ${text}`;
@@ -149,6 +151,61 @@ export const processPr = Effect.fn("processPr")(function* (
       return false;
     }
     yield* ui.finish(true, title("approved as your authenticated gh account."));
+    return true;
+  });
+
+  /**
+   * Whether the stack was rebased onto `baseTip` and pushed. GitHub does not update a
+   * stacked PR's branch, so this is the only way to bring one up to date.
+   */
+  const rebaseStack = Effect.fn("rebaseStack")(function* (
+    pr: PullRequest,
+    stackNumber: number,
+    baseTip: string,
+  ) {
+    yield* ui.start(title("rebasing its stack onto the base branch"));
+    const plan = planStackRebase(yield* api.stack(stackNumber), number);
+    const url = pr.head.repo?.ssh_url;
+    if (plan._tag === "Blocked" || url === undefined) {
+      yield* ui.finish(false, title("cannot rebase its stack; skipped."));
+      yield* ui.log(
+        `PR #${number}: ${plan._tag === "Blocked" ? plan.reason : "Its repository is unavailable, so it cannot be pushed."}`,
+      );
+      return false;
+    }
+    const result = yield* Effect.result(
+      stackRebase.run({ url, baseTip, below: plan.below, layers: plan.layers }),
+    );
+    if (Result.isFailure(result)) {
+      yield* ui.finish(false, title("stack rebase failed; skipped."));
+      yield* ui.error(result.failure.message);
+      return false;
+    }
+    const rebased = result.success;
+    if (rebased._tag === "Conflict") {
+      yield* ui.finish(false, title(`rebasing ${rebased.ref} hit conflicts; skipped.`));
+      if (rebased.detail !== "") yield* ui.log(rebased.detail);
+      yield* ui.log(
+        `PR #${number}: resolve them with \`gh stack rebase\`, push with \`gh stack push\`, then rerun.`,
+      );
+      return false;
+    }
+    if (rebased.head === pr.head.sha) {
+      yield* ui.finish(
+        false,
+        title("stack already on the base branch, but the merge is blocked; skipped."),
+      );
+      return false;
+    }
+    const others = plan.layers.length - 1;
+    yield* ui.finish(
+      true,
+      title(
+        others === 0
+          ? "rebased and pushed."
+          : `rebased and pushed, with the ${others} open PR${others === 1 ? "" : "s"} above it.`,
+      ),
+    );
     return true;
   });
 
@@ -219,7 +276,8 @@ export const processPr = Effect.fn("processPr")(function* (
       }
 
       if (options.dryRun) {
-        const update = pr.stack == null ? "update if behind" : "not update (stacked PR)";
+        const update =
+          pr.stack == null ? "update if behind" : "rebase its stack only if the merge needs it";
         yield* ui.log(
           `PR #${number}: ${pr.mergeable_state}; would ${update}, wait for required checks, approve if needed, then ${options.method}-merge.`,
         );
@@ -268,7 +326,7 @@ export const processPr = Effect.fn("processPr")(function* (
       // a branch that is behind may merge.
       if (behind > 0 && pr.stack != null && !stackedBehindLogged) {
         yield* ui.log(
-          `PR #${number}: ${behind} commits behind, but GitHub does not update a stacked PR's branch; continuing without an update.`,
+          `PR #${number}: ${behind} commits behind. GitHub does not update a stacked PR's branch, so its stack is rebased only if the merge needs it.`,
         );
         stackedBehindLogged = true;
       }
@@ -331,10 +389,11 @@ export const processPr = Effect.fn("processPr")(function* (
           yield* poll;
           continue;
         }
-        yield* ui.log(
-          `PR #${number}: merge blocked because the branch is behind, and GitHub does not update a stacked PR's branch; skipped. Run \`gh stack rebase\` and push, then rerun.`,
-        );
-        return "unmerged" as const;
+        if (!(yield* rebaseStack(fresh, fresh.stack.number, freshTip))) return "unmerged" as const;
+        updatingSha = head;
+        yield* ui.start(title("waiting for GitHub to see the rebased branch"));
+        yield* poll;
+        continue;
       }
       yield* ui.log(`PR #${number}: merge blocked; skipped (no protection bypass).`);
       // Only explains the outcome, so failing to read it must not change that outcome.
