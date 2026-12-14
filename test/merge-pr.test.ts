@@ -404,6 +404,45 @@ describe("processPr", () => {
     }),
   );
 
+  describe("in a stack", () => {
+    const stacked = pull({ mergeable_state: "behind", stack: { number: 7 } });
+
+    it.effect("merges a branch that is behind without asking GitHub to update it", () =>
+      Effect.gen(function* () {
+        const { calls, outcome, output } = yield* run({
+          pulls: [stacked, merged],
+          behind: [3],
+        });
+        assert.strictEqual(outcome, "done");
+        assert.deepStrictEqual(calls, [APPROVE, MERGE]);
+        assert.include(
+          output,
+          "3 commits behind, but GitHub does not update a stacked PR's branch",
+        );
+      }),
+    );
+
+    it.effect("skips, rather than retrying, when the merge needs an up-to-date branch", () =>
+      Effect.gen(function* () {
+        const { calls, outcome, output } = yield* run({
+          pulls: [stacked],
+          behind: [3],
+          merge: fail("Head branch is out of date"),
+        });
+        assert.strictEqual(outcome, "unmerged");
+        assert.deepStrictEqual(calls, [APPROVE, MERGE]);
+        assert.include(output, "Run `gh stack rebase` and push, then rerun.");
+      }),
+    );
+
+    it.effect("says on a dry run that it will not update the branch", () =>
+      Effect.gen(function* () {
+        const { output } = yield* run({ pulls: [stacked] }, { dryRun: true });
+        assert.include(output, "PR #1: behind; would not update (stacked PR)");
+      }),
+    );
+  });
+
   it.effect("waits for pending checks and skips failed ones", () =>
     Effect.gen(function* () {
       const pass: Check = { bucket: "pass", name: "ci", link: "https://ci/1" };

@@ -25,6 +25,8 @@ export const PullRequest = Schema.Struct({
   base: Schema.Struct({ ref: NonEmpty, sha: Sha, repo: RepoRef }),
   // `repo` is null when the fork a PR came from has been deleted.
   head: Schema.Struct({ ref: Schema.String, sha: Sha, repo: RepoRef }),
+  // Set while the PR belongs to a stack; absent where GitHub has no stacked PRs.
+  stack: Schema.optional(Schema.NullOr(Schema.Struct({ number: PrNumber }))),
 });
 export type PullRequest = typeof PullRequest.Type;
 
@@ -136,6 +138,7 @@ export interface RepoApi {
   /** The live branch tip. A PR's own `base.sha` can lag behind it. */
   readonly branchTip: (ref: string) => Effect.Effect<string, GitHubError>;
   readonly behindBy: (base: string, head: string) => Effect.Effect<number, GitHubError>;
+  /** GitHub refuses this for a PR in a stack. */
   readonly updateBranch: (number: number, head: string) => Effect.Effect<void, GitHubError>;
   readonly requiredChecks: (number: number) => Effect.Effect<ReadonlyArray<Check>, GitHubError>;
   readonly reviews: (number: number) => Effect.Effect<ReadonlyArray<Review>, GitHubError>;

@@ -193,6 +193,7 @@ export const processPr = Effect.fn("processPr")(function* (
     let deadline = (yield* Clock.currentTimeMillis) + timeoutMillis;
     let updatingSha: string | undefined;
     let approvalCheckedHead: string | undefined;
+    let stackedBehindLogged = false;
 
     yield* ui.start(readingStatus);
     while ((yield* Clock.currentTimeMillis) < deadline) {
@@ -218,8 +219,9 @@ export const processPr = Effect.fn("processPr")(function* (
       }
 
       if (options.dryRun) {
+        const update = pr.stack == null ? "update if behind" : "not update (stacked PR)";
         yield* ui.log(
-          `PR #${number}: ${pr.mergeable_state}; would update if behind, wait for required checks, approve if needed, then ${options.method}-merge.`,
+          `PR #${number}: ${pr.mergeable_state}; would ${update}, wait for required checks, approve if needed, then ${options.method}-merge.`,
         );
         return "done" as const;
       }
@@ -262,7 +264,15 @@ export const processPr = Effect.fn("processPr")(function* (
       const status = yield* ui.current;
       if (status === checkingBase) yield* ui.finish(true, title("base branch checked."));
 
-      if (behind > 0) {
+      // GitHub refuses to update a stacked PR's branch, so its own rules decide whether
+      // a branch that is behind may merge.
+      if (behind > 0 && pr.stack != null && !stackedBehindLogged) {
+        yield* ui.log(
+          `PR #${number}: ${behind} commits behind, but GitHub does not update a stacked PR's branch; continuing without an update.`,
+        );
+        stackedBehindLogged = true;
+      }
+      if (behind > 0 && pr.stack == null) {
         const running = yield* ui.current;
         if (running !== "") yield* ui.finish(false, `${running} (base changed).`);
         yield* ui.start(title(`updating branch (${behind} commits behind)`));
@@ -312,9 +322,19 @@ export const processPr = Effect.fn("processPr")(function* (
       const fresh = yield* api.pull(number);
       if (fresh.merged || fresh.mergeable === false || fresh.head.sha !== head) continue;
       const freshTip = yield* api.branchTip(fresh.base.ref);
-      if (freshTip !== baseTip || fresh.mergeable_state === "behind") {
+      if (freshTip !== baseTip) {
         yield* poll;
         continue;
+      }
+      if (fresh.mergeable_state === "behind") {
+        if (fresh.stack == null) {
+          yield* poll;
+          continue;
+        }
+        yield* ui.log(
+          `PR #${number}: merge blocked because the branch is behind, and GitHub does not update a stacked PR's branch; skipped. Run \`gh stack rebase\` and push, then rerun.`,
+        );
+        return "unmerged" as const;
       }
       yield* ui.log(`PR #${number}: merge blocked; skipped (no protection bypass).`);
       // Only explains the outcome, so failing to read it must not change that outcome.
